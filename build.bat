@@ -36,7 +36,7 @@ if errorlevel 1 (
 
 :source_ready
 echo Configuring shared Draco C API...
-cmake -S "%BASE%" -B "%BUILD_DIR%" -A %VENDOR_WINDOWS_ARCH% -DCMAKE_BUILD_TYPE=Release -DDRACO_C_SHARED=ON
+cmake -S "%BASE%." -B "%BUILD_DIR%" -A %VENDOR_WINDOWS_ARCH% -DCMAKE_BUILD_TYPE=Release -DDRACO_C_SHARED=ON
 if errorlevel 1 exit /b 1
 
 echo Building shared Draco C API...
