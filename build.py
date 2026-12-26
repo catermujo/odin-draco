@@ -15,6 +15,7 @@ UPSTREAM_REMOTE = "https://github.com/google/draco.git"
 UPSTREAM_REVISION = "052a31124c75e64dfbf4f9bc0df066e626aeef41"
 
 DARWIN_INSTALL_NAME = "@rpath/libdraco_c.dylib"
+DEFAULT_ANDROID_SDK_FALLBACK = Path("/Volumes/gamedev/android/sdk")
 
 
 def run_cmd(
@@ -59,25 +60,91 @@ def detect_os() -> str:
     raise SystemExit(f"Unsupported host OS: {platform.system()}")
 
 
-def normalize_arch(raw_arch: str, host_os: str) -> str:
+def normalize_arch(raw_arch: str, host_os: str, target: str) -> str:
     arch = raw_arch.strip().lower()
     if arch in {"x86_64", "amd64", "x64"}:
         return "x64"
-    if arch in {"aarch64", "arm64"}:
+    if arch in {"aarch64", "arm64", "arm64-v8a"}:
         return "arm64"
-    if host_os == "windows" and arch == "x86":
+    if target == "host" and host_os == "windows" and arch == "x86":
         return "x64"
     raise SystemExit(f"Unsupported architecture: {raw_arch}")
 
 
-def detect_arch(host_os: str, arch_override: str | None) -> str:
-    if arch_override:
-        return normalize_arch(arch_override, host_os)
-    if host_os == "windows":
-        raw = os.environ.get("VSCMD_ARG_TGT_ARCH") or os.environ.get("PROCESSOR_ARCHITECTURE") or platform.machine()
-    else:
-        raw = platform.machine()
-    return normalize_arch(raw, host_os)
+def resolve_arch(host_os: str, target: str, arch_override: str | None) -> str:
+    if target == "host":
+        if arch_override:
+            return normalize_arch(arch_override, host_os, target)
+        if host_os == "windows":
+            raw = os.environ.get("VSCMD_ARG_TGT_ARCH") or os.environ.get("PROCESSOR_ARCHITECTURE") or platform.machine()
+        else:
+            raw = platform.machine()
+        return normalize_arch(raw, host_os, target)
+
+    arch = normalize_arch(arch_override, host_os, target) if arch_override else "arm64"
+    if target == "ios" and arch != "arm64":
+        raise SystemExit(f"Unsupported iOS architecture: {arch} (only arm64 is supported)")
+    if target in {"android", "iossim"} and arch not in {"arm64", "x64"}:
+        raise SystemExit(f"Unsupported {target} architecture: {arch}")
+    return arch
+
+
+def resolve_mode(target: str, mode_override: str | None) -> str:
+    if target in {"ios", "iossim"}:
+        if mode_override is None:
+            return "static"
+        if mode_override != "static":
+            raise SystemExit(f"Target {target} supports static builds only (got --mode {mode_override})")
+        return "static"
+    return mode_override or "all"
+
+
+def parse_version_key(name: str) -> tuple[int | str, ...]:
+    parts: list[int | str] = []
+    for token in name.replace("-", ".").split("."):
+        parts.append(int(token) if token.isdigit() else token)
+    return tuple(parts)
+
+
+def resolve_android_ndk() -> Path:
+    for env_name in ("ODIN_ANDROID_NDK", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"):
+        value = os.environ.get(env_name)
+        if value:
+            ndk_dir = Path(value)
+            if ndk_dir.is_dir():
+                return ndk_dir
+            raise SystemExit(f"{env_name} points to a missing directory: {ndk_dir}")
+
+    sdk_dir: Path | None = None
+    for env_name in ("ODIN_ANDROID_SDK", "ANDROID_SDK_ROOT", "ANDROID_HOME"):
+        value = os.environ.get(env_name)
+        if value:
+            candidate = Path(value)
+            if candidate.is_dir():
+                sdk_dir = candidate
+                break
+    if sdk_dir is None and DEFAULT_ANDROID_SDK_FALLBACK.is_dir():
+        sdk_dir = DEFAULT_ANDROID_SDK_FALLBACK
+
+    if sdk_dir is not None:
+        ndk_root = sdk_dir / "ndk"
+        if ndk_root.is_dir():
+            candidates = [p for p in ndk_root.iterdir() if p.is_dir()]
+            if candidates:
+                candidates.sort(key=lambda p: parse_version_key(p.name), reverse=True)
+                return candidates[0]
+
+    raise SystemExit(
+        "Android NDK not found. Set ODIN_ANDROID_NDK/ANDROID_NDK_HOME/ANDROID_NDK_ROOT "
+        "or ODIN_ANDROID_SDK/ANDROID_SDK_ROOT/ANDROID_HOME."
+    )
+
+
+def resolve_ndk_llvm_bin(ndk_dir: Path) -> Path:
+    candidates = sorted(p for p in (ndk_dir / "toolchains" / "llvm" / "prebuilt").glob("*/bin") if p.is_dir())
+    if not candidates:
+        raise SystemExit(f"Android NDK LLVM prebuilt bin directory not found under {ndk_dir}")
+    return candidates[0]
 
 
 def git_stdout(repo_dir: Path, *args: str) -> str:
@@ -132,21 +199,23 @@ def find_build_file(build_dir: Path, preferred: Path, filename: str) -> Path:
     raise SystemExit(f"Expected build output missing: {filename} in {build_dir}")
 
 
-def expected_artifacts(output_dir: Path, host_os: str, mode: str) -> list[Path]:
+def expected_artifacts(output_dir: Path, platform_tag: str, mode: str) -> list[Path]:
     modes = ("shared", "static") if mode == "all" else (mode,)
     files: list[Path] = []
     for item in modes:
-        if host_os == "darwin":
+        if platform_tag == "darwin":
             if item == "shared":
                 files.append(output_dir / "libdraco_c.dylib")
             else:
                 files.append(output_dir / "draco_c.darwin.a")
-        elif host_os == "linux":
+        elif platform_tag in {"linux", "android"}:
             if item == "shared":
                 files.append(output_dir / "libdraco_c.so")
             else:
-                files.append(output_dir / "draco_c.linux.a")
-        elif host_os == "windows":
+                files.append(output_dir / f"draco_c.{platform_tag}.a")
+        elif platform_tag in {"ios", "iossim"}:
+            files.append(output_dir / f"draco_c.{platform_tag}.a")
+        elif platform_tag == "windows":
             if item == "shared":
                 files.extend([output_dir / "draco_c.dll", output_dir / "draco_c.lib"])
             else:
@@ -179,35 +248,56 @@ def combine_static_libs(
     c_api_lib: Path,
     core_lib: Path,
     output_path: Path,
-    host_os: str,
+    platform_tag: str,
+    ndk_dir: Path | None = None,
     dry_run: bool = False,
 ) -> None:
     if not dry_run and output_path.exists():
         output_path.unlink()
-    if host_os == "darwin":
+    if platform_tag == "darwin":
         run_cmd(["libtool", "-static", "-o", str(output_path), str(c_api_lib), str(core_lib)], dry_run=dry_run)
-    elif host_os == "linux":
+    elif platform_tag in {"ios", "iossim"}:
+        sdk = "iphoneos" if platform_tag == "ios" else "iphonesimulator"
+        run_cmd(
+            ["xcrun", "--sdk", sdk, "libtool", "-static", "-o", str(output_path), str(c_api_lib), str(core_lib)],
+            dry_run=dry_run,
+        )
+    elif platform_tag == "linux":
         mri_script = f"create {output_path}\naddlib {c_api_lib}\naddlib {core_lib}\nsave\nend\n"
         run_cmd(["ar", "-M"], input_text=mri_script, dry_run=dry_run)
         run_cmd(["ranlib", str(output_path)], dry_run=dry_run)
-    elif host_os == "windows":
+    elif platform_tag == "android":
+        if ndk_dir is None:
+            ndk_dir = resolve_android_ndk()
+        llvm_bin = resolve_ndk_llvm_bin(ndk_dir)
+        llvm_ar = llvm_bin / ("llvm-ar.exe" if os.name == "nt" else "llvm-ar")
+        llvm_ranlib = llvm_bin / ("llvm-ranlib.exe" if os.name == "nt" else "llvm-ranlib")
+        mri_script = f"create {output_path}\naddlib {c_api_lib}\naddlib {core_lib}\nsave\nend\n"
+        run_cmd([str(llvm_ar), "-M"], input_text=mri_script, dry_run=dry_run)
+        run_cmd([str(llvm_ranlib), str(output_path)], dry_run=dry_run)
+    elif platform_tag == "windows":
         lib_exe = resolve_msvc_tool("lib.exe")
         run_cmd([lib_exe, "/nologo", f"/OUT:{output_path}", str(c_api_lib), str(core_lib)], dry_run=dry_run)
     else:
-        raise SystemExit(f"Unsupported host OS: {host_os}")
+        raise SystemExit(f"Unsupported platform tag: {platform_tag}")
 
 
 def build_variant(
     base_dir: Path,
     output_dir: Path,
     host_os: str,
+    target: str,
+    platform_tag: str,
     arch: str,
     mode: str,
     jobs: int,
+    android_api: str,
+    ios_min_os: str,
     dry_run: bool = False,
 ) -> None:
-    build_dir = base_dir / f"build_{mode}_{host_os}_{arch}"
+    build_dir = base_dir / f"build_{mode}_{platform_tag}_{arch}"
     shared_flag = "ON" if mode == "shared" else "OFF"
+    ndk_dir: Path | None = None
 
     configure_cmd = [
         "cmake",
@@ -218,10 +308,37 @@ def build_variant(
         "-DCMAKE_BUILD_TYPE=Release",
         f"-DDRACO_C_SHARED={shared_flag}",
     ]
-    if host_os == "windows":
-        configure_cmd.extend(["-A", arch])
+    if target == "host":
+        if host_os == "windows":
+            configure_cmd.extend(["-A", arch])
+    elif target == "android":
+        ndk_dir = resolve_android_ndk()
+        toolchain = ndk_dir / "build" / "cmake" / "android.toolchain.cmake"
+        if not toolchain.is_file():
+            raise SystemExit(f"Android NDK CMake toolchain missing: {toolchain}")
+        abi = "arm64-v8a" if arch == "arm64" else "x86_64"
+        configure_cmd.extend(
+            [
+                f"-DCMAKE_TOOLCHAIN_FILE={toolchain}",
+                f"-DANDROID_ABI={abi}",
+                f"-DANDROID_PLATFORM=android-{android_api}",
+            ]
+        )
+    elif target in {"ios", "iossim"}:
+        if host_os != "darwin":
+            raise SystemExit(f"Target {target} requires a macOS host")
+        sysroot = "iphoneos" if target == "ios" else "iphonesimulator"
+        apple_arch = "arm64" if arch == "arm64" else "x86_64"
+        configure_cmd.extend(
+            [
+                "-DCMAKE_SYSTEM_NAME=iOS",
+                f"-DCMAKE_OSX_SYSROOT={sysroot}",
+                f"-DCMAKE_OSX_ARCHITECTURES={apple_arch}",
+                f"-DCMAKE_OSX_DEPLOYMENT_TARGET={ios_min_os}",
+            ]
+        )
 
-    print(f"Configuring {mode} Draco C API in {build_dir.name}...")
+    print(f"Configuring {mode} Draco C API ({platform_tag}_{arch}) in {build_dir.name}...")
     run_cmd(configure_cmd, dry_run=dry_run)
 
     build_cmd = [
@@ -242,7 +359,7 @@ def build_variant(
         output_dir.mkdir(parents=True, exist_ok=True)
 
     if mode == "shared":
-        if host_os == "darwin":
+        if platform_tag == "darwin":
             src = build_dir / "libdraco_c.dylib"
             dst = output_dir / "libdraco_c.dylib"
             if dry_run:
@@ -252,7 +369,7 @@ def build_variant(
                     raise SystemExit(f"Expected build output missing: {src}")
                 shutil.copy2(src, dst)
             ensure_darwin_install_name(dst, dry_run=dry_run)
-        elif host_os == "linux":
+        elif platform_tag in {"linux", "android"}:
             src = build_dir / "libdraco_c.so"
             dst = output_dir / "libdraco_c.so"
             if dry_run:
@@ -261,7 +378,7 @@ def build_variant(
                 if not src.is_file():
                     raise SystemExit(f"Expected build output missing: {src}")
                 shutil.copy2(src, dst)
-        elif host_os == "windows":
+        elif platform_tag == "windows":
             if dry_run:
                 print(f"[dry-run] copy draco_c.dll and draco_c.lib from {build_dir} -> {output_dir}")
             else:
@@ -270,19 +387,19 @@ def build_variant(
                 shutil.copy2(dll_src, output_dir / "draco_c.dll")
                 shutil.copy2(lib_src, output_dir / "draco_c.lib")
         else:
-            raise SystemExit(f"Unsupported host OS: {host_os}")
+            raise SystemExit(f"Unsupported shared platform tag: {platform_tag}")
     else:
-        if host_os in {"darwin", "linux"}:
+        if platform_tag in {"darwin", "linux", "android", "ios", "iossim"}:
             c_api_lib = build_dir / "libdraco_c.a"
             core_lib = build_dir / "draco" / "libdraco.a"
-            output_path = output_dir / f"draco_c.{host_os}.a"
+            output_path = output_dir / f"draco_c.{platform_tag}.a"
             if not dry_run:
                 if not c_api_lib.is_file():
                     raise SystemExit(f"Expected build output missing: {c_api_lib}")
                 if not core_lib.is_file():
                     raise SystemExit(f"Expected build output missing: {core_lib}")
-            combine_static_libs(c_api_lib, core_lib, output_path, host_os, dry_run=dry_run)
-        elif host_os == "windows":
+            combine_static_libs(c_api_lib, core_lib, output_path, platform_tag, ndk_dir=ndk_dir, dry_run=dry_run)
+        elif platform_tag == "windows":
             output_path = output_dir / "draco_c_static.lib"
             if dry_run:
                 c_api_lib = build_dir / "Release" / "draco_c.lib"
@@ -290,13 +407,13 @@ def build_variant(
             else:
                 c_api_lib = find_build_file(build_dir, build_dir / "Release" / "draco_c.lib", "draco_c.lib")
                 core_lib = find_build_file(build_dir, build_dir / "draco" / "Release" / "draco.lib", "draco.lib")
-            combine_static_libs(c_api_lib, core_lib, output_path, host_os, dry_run=dry_run)
+            combine_static_libs(c_api_lib, core_lib, output_path, platform_tag, dry_run=dry_run)
         else:
-            raise SystemExit(f"Unsupported host OS: {host_os}")
+            raise SystemExit(f"Unsupported platform tag: {platform_tag}")
 
 
-def verify_artifacts(output_dir: Path, host_os: str, mode: str) -> None:
-    artifacts = expected_artifacts(output_dir, host_os, mode)
+def verify_artifacts(output_dir: Path, platform_tag: str, mode: str) -> None:
+    artifacts = expected_artifacts(output_dir, platform_tag, mode)
     missing_or_empty: list[Path] = []
     for path in artifacts:
         if not path.is_file() or path.stat().st_size == 0:
@@ -311,15 +428,31 @@ def verify_artifacts(output_dir: Path, host_os: str, mode: str) -> None:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build Google Draco C API native libraries for odin-draco.")
     parser.add_argument(
+        "--target",
+        choices=("host", "android", "ios", "iossim"),
+        default="host",
+        help="Target platform to build or verify (default: host).",
+    )
+    parser.add_argument(
         "--mode",
         choices=("all", "shared", "static"),
-        default="all",
-        help="Build mode to run or verify (default: all).",
+        default=None,
+        help="Build mode (default: all on host/android, static on ios/iossim).",
     )
     parser.add_argument(
         "--arch",
         default=None,
-        help="Target architecture override (x64 or arm64; auto-detected by default).",
+        help="Target architecture override (x64 or arm64; auto-detected on host, arm64 on mobile).",
+    )
+    parser.add_argument(
+        "--android-api",
+        default=os.environ.get("ANDROID_API", "34"),
+        help="Android API level (default: ANDROID_API or 34).",
+    )
+    parser.add_argument(
+        "--ios-min-os",
+        default=os.environ.get("IOS_MIN_OS") or os.environ.get("IOS_SIM_MIN") or "18.0",
+        help="Minimum iOS / iOS Simulator deployment target (default: IOS_MIN_OS, IOS_SIM_MIN, or 18.0).",
     )
     parser.add_argument(
         "--jobs",
@@ -347,21 +480,35 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     base_dir = Path(__file__).resolve().parent
     host_os = detect_os()
-    arch = detect_arch(host_os, args.arch)
-    output_dir = base_dir / f"{host_os}_{arch}"
+    arch = resolve_arch(host_os, args.target, args.arch)
+    mode = resolve_mode(args.target, args.mode)
+    platform_tag = host_os if args.target == "host" else args.target
+    output_dir = base_dir / f"{platform_tag}_{arch}"
 
     if args.verify_only:
-        verify_artifacts(output_dir, host_os, args.mode)
+        verify_artifacts(output_dir, platform_tag, mode)
         return 0
 
     ensure_upstream_source(base_dir / "draco", UPSTREAM_REMOTE, UPSTREAM_REVISION, dry_run=args.dry_run)
 
-    modes = ("shared", "static") if args.mode == "all" else (args.mode,)
-    for mode in modes:
-        build_variant(base_dir, output_dir, host_os, arch, mode, args.jobs, dry_run=args.dry_run)
+    modes = ("shared", "static") if mode == "all" else (mode,)
+    for item in modes:
+        build_variant(
+            base_dir,
+            output_dir,
+            host_os,
+            args.target,
+            platform_tag,
+            arch,
+            item,
+            args.jobs,
+            args.android_api,
+            args.ios_min_os,
+            dry_run=args.dry_run,
+        )
 
     if not args.dry_run:
-        verify_artifacts(output_dir, host_os, args.mode)
+        verify_artifacts(output_dir, platform_tag, mode)
     return 0
 
 
